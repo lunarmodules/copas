@@ -53,5 +53,6 @@ build = {
    },
    copy_directories = {
       "docs",
+      "examples",
    },
 }
