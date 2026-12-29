@@ -50,11 +50,36 @@ local TIMEOUT_PRECISION = 0.1  -- 100ms
 local fnil = function() end
 
 
+-- Optional integration with https://github.com/Tieske/yieldto.lua: if
+-- installed, Copas's own internal yields (below) relay through
+-- `coroutine.yieldto` instead of a plain `coroutine.yield`, so a nested
+-- coroutine created by application code (with a plain, yieldto-unaware
+-- `coroutine.resume`) can still reach Copas's real dispatcher through
+-- Copas's own primitives (`copas.pause`, `copas.sleep`, socket waits, ...).
+-- Must run before any `coroutine.*` global is captured below, so that
+-- capture picks up the patched versions `install()` installs.
+pcall(function() require("yieldto").install() end)
+
+
 local coroutine_create = coroutine.create
 local coroutine_running = coroutine.running
 local coroutine_yield = coroutine.yield
 local coroutine_resume = coroutine.resume
 local coroutine_status = coroutine.status
+
+-- `coroutine.yieldto` exists as a global only if the `install()` attempt
+-- above succeeded; stand in with a plain yield (dropping the target) when
+-- it didn't, reproducing today's existing single-level-only behavior.
+local coroutine_yieldto = coroutine.yieldto or function(_, ...) -- luacheck: ignore
+  return coroutine_yield(...)
+end
+
+-- Copas's own dispatch context for the task currently being ticked, i.e.
+-- whoever is running when `_doTick` is about to call `coroutine_resume`
+-- below -- not the task itself. A nested coroutine's relayed yield (via
+-- `coroutine_yieldto`) needs this as its target to reach Copas's real
+-- dispatcher, however many coroutine levels the yield actually came from.
+local yieldto_target
 
 
 -- nil-safe versions for pack/unpack
@@ -523,7 +548,7 @@ local function wait_on(queue, skt)
     return nil, err
   end
   queue:insert(skt)
-  coroutine_yield(skt, queue)
+  coroutine_yieldto(yieldto_target, skt, queue)
   return true
 end
 
@@ -1305,7 +1330,14 @@ local function _doTick (co, skt, ...)
   -- res: the socket (being read/write on) or the time to sleep
   -- new_q: either _writing, _reading, or _sleeping
   -- local time_before = gettime()
+  -- `_doTick` is re-entrant (a task's own code can call `copas.addthread()`
+  -- or `copas.addserver()`, which synchronously ticks the new thread/server
+  -- before this call returns), so the target must be saved and restored
+  -- around the resume, not just set once.
+  local previous_target = yieldto_target
+  yieldto_target = coroutine_running()
   local ok, res, new_q = coroutine_resume(co, skt, ...)
+  yieldto_target = previous_target
   -- local duration = gettime() - time_before
   -- if duration > 1 then
   --   duration = math.floor(duration * 1000)
@@ -1486,7 +1518,7 @@ end
 -- If sleeptime < 0 then it sleeps until explicitly woken up using 'wakeup'
 -- TODO: deprecated, remove in next major
 function copas.sleep(sleeptime)
-  coroutine_yield((sleeptime or 0), _sleeping)
+  coroutine_yieldto(yieldto_target, (sleeptime or 0), _sleeping)
 end
 
 
@@ -1495,9 +1527,9 @@ end
 function copas.pause(sleeptime)
   local s = gettime()
   if sleeptime and sleeptime > 0 then
-    coroutine_yield(sleeptime, _sleeping)
+    coroutine_yieldto(yieldto_target, sleeptime, _sleeping)
   else
-    coroutine_yield(0, _sleeping)
+    coroutine_yieldto(yieldto_target, 0, _sleeping)
   end
   return gettime() - s
 end
@@ -1506,7 +1538,7 @@ end
 -- yields the current coroutine until explicitly woken up using 'wakeup'
 function copas.pauseforever()
   local s = gettime()
-  coroutine_yield(-1, _sleeping)
+  coroutine_yieldto(yieldto_target, -1, _sleeping)
   return gettime() - s
 end
 
